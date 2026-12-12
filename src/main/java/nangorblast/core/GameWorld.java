@@ -23,22 +23,22 @@ import nangorblast.powerup.PowerUpFactory;
 import nangorblast.powerup.PowerUpType;
 
 /**
- * Pusat state permainan (F00.1). Restart = membangun ulang lewat initialize().
- *
- * ATURAN: semua perubahan state hanya dari thread GameLoop. Modul lain
- * (Player, Bomb, Enemy, ...) berinteraksi dengan dunia lewat method publik di sini.
+ * Pusat state permainan (Model pada arsitektur MVC, F00.1).
+ * Seluruh mutasi state hanya dijalankan dari thread GameLoop sehingga aman dari race condition.
+ * Modul lain (Player, Bomb, Enemy, PowerUp) berinteraksi dengan dunia melalui method publik di sini.
  */
 public class GameWorld implements Updatable {
-    public static final double GAME_DURATION = 300.0;
+    public static final double GAME_DURATION = 300.0; // Durasi permainan standar: 300 detik (5 menit)
 
-    private final Path mapPath;
+    private final Path mapPath;                       // Path ke file konfigurasi map (mis. config/blue_resort.txt)
     private final RandomGenerator random = new Random();
-    private Map currentMap;
-    private Player player;
-    private Score score = new Score();
-    private double timer;
-    private GameState gameState = GameState.MENU;
+    private Map currentMap;                           // Peta aktif beserta grid, block, water tile, switch, dan gate
+    private Player player;                            // Objek pemain utama (Deeper)
+    private Score score = new Score();                // Pengelola skor pemain
+    private double timer;                             // Sisa waktu permainan (dalam detik)
+    private GameState gameState = GameState.MENU;     // Status permainan saat ini
 
+    // Koleksi generik type-safe untuk menyimpan seluruh entitas dinamis (Bomb, Explosion, Enemy, PowerUp)
     private final EntityList<GameEntity> entities = new EntityList<>();
 
     public GameWorld(Path mapPath) {
@@ -48,39 +48,48 @@ public class GameWorld implements Updatable {
     // ------------------------------------------------------------ siklus hidup
 
     /**
-     * F00: bangun dunia dari nol.
-     * @throws IllegalStateException bila map tidak dapat dimuat / tidak valid.
+     * F00: Membangun/mereset dunia permainan dari nol.
+     * @throws IllegalStateException jika file map gagal dibaca atau tidak lolos MapValidator.
      */
     public void initialize() {
         try {
-            currentMap = Map.loadFromFile(mapPath);
+            currentMap = Map.loadFromFile(mapPath); // Muat & validasi struktur map
         } catch (IOException e) {
             throw new IllegalStateException("Gagal memuat map: " + mapPath + ": " + e.getMessage(), e);
         }
 
+        // Inisialisasi ulang Player, Score, daftar entitas, timer, dan status PLAYING
         player = new Player(currentMap.getPlayerSpawn());
         score = new Score();
         entities.clear();
         timer = GAME_DURATION;
         gameState = GameState.PLAYING;
 
-        // Spawn 5 Normal Enemy + Boss Leviathan
+        // Buat dan masukkan 5 Normal Enemy + 1 Boss Leviathan ke dalam dunia lewat EnemyFactory
         for (Enemy enemy : EnemyFactory.createAll(this, currentMap)) {
             entities.add(enemy);
         }
 
-        // Spawn 1 Remote Detonator yang dijamin terjangkau (F06.3)
+        // Tempatkan 1 item Remote Detonator pada tile yang dijamin bisa dijangkau pemain (F06.3)
         PowerUpFactory.findGuaranteedRemoteTile(currentMap)
                 .ifPresent(pos -> entities.add(PowerUpFactory.create(PowerUpType.REMOTE_DETONATOR, pos)));
 
+        // Sinkronkan posisi entitas awal dengan map (untuk status Gate)
         refreshMapOccupancy();
     }
 
-    /** F00.4: Restart mengembalikan seluruh state permainan ke kondisi awal. */
+    /** F00.4: Mengulang permainan dengan membangun ulang seluruh state awal. */
     public void restart() {
         initialize();
     }
 
+    /**
+     * Siklus update utama setiap tick:
+     * 1. Kurangi timer
+     * 2. Update map, pergerakan pemain, dan seluruh entitas (Bomb, Explosion, Enemy, Boss)
+     * 3. Proses interaksi (ledakan berantai, damage, kontak musuh, ambil power-up)
+     * 4. Bersihkan entitas mati/nonaktif dan cek respawn pemain
+     */
     @Override
     public void update(double deltaTime) {
         if (gameState != GameState.PLAYING) {
@@ -89,29 +98,32 @@ public class GameWorld implements Updatable {
         updateTimer(deltaTime);
         refreshMapOccupancy();
         currentMap.update(deltaTime);
-        player.update(deltaTime);
-        player.updateMovement(deltaTime, this);
-        entities.updateAll(deltaTime);
+        player.update(deltaTime);               // Update timer kebal (invulnerability) pemain
+        player.updateMovement(deltaTime, this); // Terapkan input gerakan yang tertahan
+        entities.updateAll(deltaTime);          // Update fuse bom, durasi ledakan, AI musuh, dan serangan boss
         refreshMapOccupancy();
-        currentMap.update(0.0);
+        currentMap.update(0.0);                 // Cek ulang Gate jika ada musuh/bom yang berpindah
 
-        updateInteractions();
-        entities.removeInactive();
-        player.tryRespawn(this);
+        updateInteractions();                   // Proses semua tabrakan, ledakan, dan drop item
+        entities.removeInactive();              // Hapus entitas yang sudah nonaktif (musuh mati, bom meledak, dll.)
+        player.tryRespawn(this);                // Hidupkan kembali pemain di titik aman jika masih punya nyawa
         refreshMapOccupancy();
         currentMap.update(0.0);
     }
 
+    /** Mengurangi sisa waktu permainan tanpa pernah turun di bawah 0. */
     public void updateTimer(double deltaTime) {
         timer = Math.max(0.0, timer - deltaTime);
     }
 
+    /** Mengembalikan sisa waktu dibulatkan ke atas (agar 0.1 detik tetap tampil 1 detik). */
     public int getRemainingSeconds() {
         return (int) Math.ceil(timer);
     }
 
     // ------------------------------------------------------------ akhir permainan
 
+    /** Transisi ke kondisi MENANG: tambahkan bonus nyawa & sisa waktu ke skor akhir. */
     public void onWin() {
         if (gameState != GameState.PLAYING) {
             return;
@@ -120,6 +132,7 @@ public class GameWorld implements Updatable {
         gameState = GameState.WIN;
     }
 
+    /** Transisi ke kondisi KALAH (tanpa bonus skor akhir). */
     public void onLose() {
         if (gameState != GameState.PLAYING) {
             return;
@@ -127,13 +140,13 @@ public class GameWorld implements Updatable {
         gameState = GameState.LOSE;
     }
 
-    /** Player berdiri di tile Exit. */
+    /** Mengecek apakah pemain sedang hidup dan berdiri tepat di tile pintu keluar (Exit). */
     public boolean isPlayerOnExit() {
         return !player.isRespawning()
                 && player.getPosition().equals(currentMap.getExitPosition());
     }
 
-    /** Mengembalikan true bila seluruh Normal Enemy & Boss sudah dikalahkan (F09.4). */
+    /** Mengecek apakah seluruh musuh (baik Normal Enemy maupun Boss) sudah dikalahkan (F09.4). */
     public boolean allBossesDefeated() {
         return entities.snapshot().stream()
                 .noneMatch(entity -> entity instanceof Enemy && entity.isActive());
@@ -141,19 +154,19 @@ public class GameWorld implements Updatable {
 
     // ------------------------------------------------------------ untuk P2/P3/P4
 
-    /** Mendaftarkan entitas dinamis dunia. */
+    /** Mendaftarkan entitas baru (mis. Bomb yang baru dipasang atau Explosion) ke dunia. */
     public void addEntity(GameEntity entity) {
         entities.add(entity);
         refreshMapOccupancy();
         currentMap.update(0.0);
     }
 
-    /** Tambah skor (nilai berasal dari scoreValue Enemy/Boss). */
+    /** Menambahkan poin ke skor pemain saat berhasil mengalahkan musuh/boss. */
     public void addScore(int points) {
         score.addPoints(points);
     }
 
-    /** Cek apakah tile ditempati Player atau entitas aktif lain. */
+    /** Mengecek apakah suatu tile sedang ditempati oleh Player atau entitas aktif lainnya. */
     public boolean isOccupied(Position position) {
         boolean occupiedByPlayer = player.getLives() > 0
                 && !player.isRespawning()
@@ -161,19 +174,22 @@ public class GameWorld implements Updatable {
         return occupiedByPlayer || !getEntitiesAt(position).isEmpty();
     }
 
-    /** Entitas aktif di tile tertentu. */
+    /** Mengambil daftar semua entitas aktif yang berada di koordinat tile tertentu. */
     public List<GameEntity> getEntitiesAt(Position position) {
         return entities.findAt(position);
     }
 
-    /** Cek apakah Player dapat memasuki tile tertentu. */
+    /** Mengecek apakah Player boleh melangkah ke suatu tile (bukan tembok/gate tertutup/bom/musuh). */
     public boolean canPlayerEnter(Position position) {
         return currentMap.isWalkable(position)
             && getEntitiesAt(position).stream()
                     .noneMatch(GameEntity::blocksPlayerMovement);
     }
 
-    /** Cari tile respawn terdekat. */
+    /**
+     * Mencari tile kosong terdekat dari titik spawn awal (berdasarkan jarak Manhattan)
+     * untuk menempatkan pemain saat respawn agar tidak langsung tertimpa musuh/bom.
+     */
     public Optional<Position> findRespawnTile(Position spawn) {
         Position nearest = null;
         int nearestDistance = Integer.MAX_VALUE;
@@ -195,24 +211,30 @@ public class GameWorld implements Updatable {
         return Optional.ofNullable(nearest);
     }
 
+    /** Dipanggil setiap kali Player berpindah tile (mis. untuk mengaktifkan Switch pembuka/penutup Gate). */
     public void onPlayerPositionChanged() {
         refreshMapOccupancy();
         currentMap.onPlayerEnteredTile(player.getPosition());
         currentMap.update(0.0);
     }
 
+    /** Dipanggil setelah Player muncul kembali (respawn) di peta. */
     public void onPlayerRespawned() {
         refreshMapOccupancy();
         currentMap.onPlayerRespawned(player.getPosition());
         currentMap.update(0.0);
     }
 
+    /**
+     * Memberi tahu Map tile mana saja yang sedang ditempati objek fisik (Player, Bomb, Enemy).
+     * Digunakan Map agar Gate tidak menutup menjepit entitas yang masih berdiri di atasnya.
+     */
     private void refreshMapOccupancy() {
         Set<Position> positions = new HashSet<>();
         if (player.getLives() > 0 && !player.isRespawning()) {
             positions.add(player.getPosition());
         }
-        // Sertakan Enemy/Boss dan Bomb aktif sebagai penghuni Gate; bukan Power-Up atau Explosion.
+        // PowerUp dan Explosion tidak dianggap penghalang penutupan Gate
         for (GameEntity entity : entities.snapshot()) {
             if (!entity.isActive()) {
                 continue;
@@ -224,7 +246,13 @@ public class GameWorld implements Updatable {
         currentMap.setOccupiedPositions(positions);
     }
 
+    /**
+     * Mengelola seluruh interaksi antar-entitas dalam satu tick:
+     * ledakan bom (termasuk reaksi berantai), kemunculan Power-Up, damage ledakan,
+     * tabrakan pemain dengan musuh, dan pengambilan Power-Up.
+     */
     private void updateInteractions() {
+        // 1. Pisahkan snapshot entitas aktif ke daftar spesifik agar mudah diproses
         List<Bomb> bombs = new ArrayList<>();
         List<Explosion> explosions = new ArrayList<>();
         List<Enemy> enemies = new ArrayList<>();
@@ -245,11 +273,12 @@ public class GameWorld implements Updatable {
             }
         }
 
+        // 2. Kumpulkan semua bom yang sumbunya habis atau terkena ledakan yang sudah aktif
         ArrayDeque<Bomb> pending = new ArrayDeque<>();
 
         for (Bomb bomb : bombs) {
             if (explosions.stream().anyMatch(blast -> blast.hits(bomb.getPosition()))) {
-                bomb.trigger();
+                bomb.trigger(); // Picu bom agar segera meledak
             }
 
             if (bomb.isReadyToDetonate()) {
@@ -257,7 +286,7 @@ public class GameWorld implements Updatable {
             }
         }
 
-        // Bom ikut meledak bila terkena ledakan bom lain.
+        // 3. Proses ledakan berantai (Chain Reaction) menggunakan antrean BFS (ArrayDeque)
         while (!pending.isEmpty()) {
             Bomb bomb = pending.removeFirst();
             Explosion explosion = bomb.detonate();
@@ -265,10 +294,12 @@ public class GameWorld implements Updatable {
                 continue;
             }
 
+            // Hitung penyebaran api ledakan 4 arah dan hancurkan DestructibleBlock yang terkena
             explosion.calculateAffectedTiles(currentMap);
             explosions.add(explosion);
             addEntity(explosion);
 
+            // Jika ledakan baru ini mengenai bom lain yang belum meledak, masukkan ke antrean
             for (Bomb other : bombs) {
                 if (other.isActive()
                         && !other.isReadyToDetonate()
@@ -279,19 +310,22 @@ public class GameWorld implements Updatable {
             }
         }
 
-        // Munculkan Power-Up dari DestructibleBlock yang baru hancur
+        // 4. Munculkan Power-Up acak pada koordinat DestructibleBlock yang baru saja hancur
         for (Position dropPos : currentMap.collectPowerUpDrops()) {
             addEntity(PowerUpFactory.createRandom(dropPos, random));
         }
 
-        // Efek ledakan ke Player, Normal Enemy, dan Boss
+        // 5. Terapkan damage dari setiap Explosion aktif ke Player, Normal Enemy, dan Boss
         for (Explosion explosion : explosions) {
             if (explosion.hits(player.getPosition())) {
+                // DamageActivation menjamin satu ledakan tidak mengurangi nyawa pemain berkali-kali
                 player.takeDamage(explosion.getDamageActivation(), this);
             }
             for (Enemy enemy : enemies) {
                 if (enemy.isActive() && explosion.hits(enemy.getPosition())) {
+                    // Boss menerima damage sesuai jenis bom (PumpedBomb lebih besar), Normal Enemy selalu 1
                     int damage = (enemy instanceof Boss) ? explosion.getBossDamage() : 1;
+                    // takeHit memakai IdentityHashMap agar satu objek Explosion hanya melukai musuh sekali
                     if (enemy.takeHit(explosion, damage) && enemy.isDefeated()) {
                         addScore(enemy.getScoreValue());
                     }
@@ -299,17 +333,17 @@ public class GameWorld implements Updatable {
             }
         }
 
-        // Kontak Player dengan Enemy/Boss dan pengambilan Power-Up
+        // 6. Cek kontak fisik Player dengan musuh serta pengambilan Power-Up di tile yang sama
         if (player.getLives() > 0 && !player.isRespawning()) {
             Position playerPos = player.getPosition();
             for (Enemy enemy : enemies) {
                 if (enemy.isActive() && enemy.getPosition().equals(playerPos)) {
-                    enemy.onContact(player);
+                    enemy.onContact(player); // Kurangi nyawa pemain jika tidak sedang invulnerable
                 }
             }
             for (PowerUp powerUp : powerUps) {
                 if (powerUp.isActive() && powerUp.getPosition().equals(playerPos)) {
-                    powerUp.collect(player);
+                    powerUp.collect(player); // Terapkan efek Power-Up (Template Method) lalu nonaktifkan item
                 }
             }
         }

@@ -12,12 +12,22 @@ import javax.imageio.ImageIO;
 
 import nangorblast.core.Direction;
 
+/**
+ * Mengelola pemuatan (preloading) dan caching seluruh aset visual (gambar PNG & font TTF).
+ *
+ * Tujuan Desain:
+ * - Mencegah lag/stuttering: ImageIO.read() mahal jika dipanggil berulang kali di dalam
+ *   paintComponent() (20 FPS), sehingga semua gambar dimuat sekali di awal ke dalam HashMap.
+ * - Single Responsibility Principle (SRP): Memisahkan urusan I/O file aset dari logika
+ *   penggambaran layar di GamePanel dan GuiMain.
+ */
 public class AssetManager {
-    private final Path root;
-    private final Map<String, BufferedImage> cache = new HashMap<>();
-    private final Font baseTitleFont;
-    private final Font baseBodyFont;
+    private final Path root;                                         // Direktori akar folder aset (mis. "assets/")
+    private final Map<String, BufferedImage> cache = new HashMap<>(); // Cache gambar (key = path relatif)
+    private final Font baseTitleFont;                                // Font dasar untuk judul/HUD (PressStart2P)
+    private final Font baseBodyFont;                                 // Font dasar untuk teks detail (VT323)
 
+    /** Memuat seluruh gambar dan font saat aplikasi pertama kali dijalankan. */
     public AssetManager(Path assetRoot) {
         this.root = assetRoot;
         preloadAll();
@@ -25,6 +35,10 @@ public class AssetManager {
         this.baseBodyFont = loadBaseFont("fonts/VT323-Regular.ttf");
     }
 
+    /**
+     * Memuat file TrueType Font (.ttf) dari folder aset.
+     * Jika file font gagal dimuat/tidak ada, gunakan font bawaan "Monospaced" agar aplikasi tidak crash.
+     */
     private Font loadBaseFont(String relPath) {
         try {
             File fontFile = root.resolve(relPath).toFile();
@@ -34,30 +48,41 @@ public class AssetManager {
         }
     }
 
+    /** Menghasilkan turunan font judul dengan ukuran `size` tertentu (Font bersifat immutable). */
     public Font titleFont(float size) {
         return baseTitleFont.deriveFont(Font.PLAIN, size);
     }
 
+    /** Menghasilkan turunan font isi/detail dengan ukuran `size` tertentu. */
     public Font bodyFont(float size) {
         return baseBodyFont.deriveFont(Font.PLAIN, size);
     }
 
+    /**
+     * Membaca seluruh file sprite PNG ke dalam `cache` di awal.
+     * Menggunakan pendekatan fail-fast: langsung melempar IllegalStateException jika ada aset
+     * yang hilang atau rusak agar bug langsung terdeteksi saat startup.
+     */
     private void preloadAll() {
         String[] files = {
+            // Aset tile peta, bom, ledakan, dan menu utama
             "block_destructible.png", "block_indestructible.png",
             "bomb_normal.png", "bomb_pumped.png", "bomb_remote.png",
             "exit.png", "explosion.png", "floor.png",
             "gate_closed.png", "gate_open.png", "logo.png",
-
-            
             "title_screen.png",
 
+            // Aset Power-Up, mekanisme arena, dan efek serangan boss
             "powerUp_bomb.png", "powerUp_fire.png", "powerUp_heart.png",
             "powerUp_remote.png", "powerUp_speed.png",
             "switch.png", "warning.png", "water_tile.png", "wave.png",
+
+            // Aset sprite Boss Leviathan dan Normal Enemy (4 arah hadap)
             "bos/leviathan.png",
             "enemy/enemy_down.png", "enemy/enemy_left.png",
             "enemy/enemy_right.png", "enemy/enemy_up.png",
+
+            // Aset sprite animasi Player (4 arah x 3 frame: diam, langkah kiri, langkah kanan)
             "player/player_down.png", "player/player_down_left.png",
             "player/player_down_right.png",
             "player/player_left.png", "player/player_left_left.png",
@@ -90,10 +115,15 @@ public class AssetManager {
         }
     }
 
+    /** Mengambil gambar dari cache berdasarkan key path relatifnya (kompleksitas waktu O(1)). */
     public BufferedImage get(String key) {
         return cache.get(key);
     }
 
+    /**
+     * Memilih sprite Player sesuai arah hadap (`dir`) dan frame langkah kaki (`stepFrame`):
+     * 1 = kaki kiri, 2 = kaki kanan, selain itu (0) = berdiri diam.
+     */
     public BufferedImage getPlayerSprite(Direction dir, int stepFrame) {
         String d = dir.name().toLowerCase();
 
@@ -104,6 +134,7 @@ public class AssetManager {
         };
     }
 
+    /** Mengambil sprite Normal Enemy sesuai arah geraknya (UP, DOWN, LEFT, RIGHT). */
     public BufferedImage getEnemySprite(Direction dir) {
         return get("enemy/enemy_" + dir.name().toLowerCase() + ".png");
     }

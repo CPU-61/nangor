@@ -36,18 +36,33 @@ import nangorblast.player.Player;
 import nangorblast.powerup.PowerUp;
 import nangorblast.ui.Renderer;
 
+/**
+ * Kanvas utama layar permainan (View pada arsitektur MVC).
+ *
+ * Penerapan Konsep OOP & Concurrency:
+ * - Mewarisi JPanel untuk custom 2D rendering lewat paintComponent().
+ * - Mengimplementasikan Renderer (Dependency Inversion Principle): hanya membaca state
+ *   dari GameWorld tanpa pernah memodifikasi logika permainan.
+ * - Thread-safety: render() dipanggil oleh thread GameLoop, sedangkan paintComponent()
+ *   dieksekusi oleh Swing Event Dispatch Thread (EDT); dihubungkan lewat field `volatile`.
+ */
 public class GamePanel extends JPanel implements Renderer {
-    public static final int TILE_SIZE = 48;
-    private static final int HUD_HEIGHT = 54;
-    private static final int FOOTER_HEIGHT = 34;
-    private static final long WATER_TRAIL_DURATION_MS = 450L;
+    public static final int TILE_SIZE = 48;                // Ukuran 1 tile peta dalam piksel (48x48 px)
+    private static final int HUD_HEIGHT = 54;              // Tinggi panel informasi atas (Skor, Nyawa, Waktu, Bom)
+    private static final int FOOTER_HEIGHT = 34;           // Tinggi bar petunjuk kontrol di bagian bawah
+    private static final long WATER_TRAIL_DURATION_MS = 450L; // Durasi efek jejak air serangan Leviathan (450 ms)
 
     private final AssetManager assets;
-    private final PlayerAnimator playerAnimator = new PlayerAnimator();
+    private final PlayerAnimator playerAnimator = new PlayerAnimator(); // Komposisi: pengatur animasi langkah Player
+
+    // IdentityHashMap membandingkan referensi objek (==) untuk melacak arah hadap tiap instance Enemy
     private final java.util.Map<Object, Position> enemyPrevPos = new IdentityHashMap<>();
     private final java.util.Map<Object, Direction> enemyFacing = new IdentityHashMap<>();
+
+    // Menyimpan timestamp kapan suatu tile terkena serangan air agar bisa digambar efek pudar (fade-out)
     private final java.util.Map<Position, Long> waterTrailTimestamps = new HashMap<>();
 
+    // Pre-allocated Font agar tidak membuat objek Font baru di setiap frame paintComponent()
     private final Font hudFont;
     private final Font widgetTitleFont;
     private final Font widgetDetailFont;
@@ -55,6 +70,7 @@ public class GamePanel extends JPanel implements Renderer {
     private final Font overlayTitleFont;
     private final Font overlayHintFont;
 
+    // volatile menjamin referensi GameWorld terbaru langsung terlihat oleh Swing EDT saat repaint()
     private volatile GameWorld currentWorld;
 
     public GamePanel(AssetManager assets, int mapWidth, int mapHeight) {
@@ -66,21 +82,27 @@ public class GamePanel extends JPanel implements Renderer {
         this.overlayTitleFont = assets.titleFont(20f);
         this.overlayHintFont = assets.bodyFont(22f);
 
+        // Hitung dimensi total kanvas: lebar peta x 48 px, tinggi peta x 48 px + HUD atas + Footer bawah
         setPreferredSize(new Dimension(
                 mapWidth * TILE_SIZE,
                 mapHeight * TILE_SIZE + HUD_HEIGHT + FOOTER_HEIGHT
         ));
         setBackground(new Color(15, 23, 42));
-        setDoubleBuffered(true);
-        setFocusable(true);
+        setDoubleBuffered(true); // Aktifkan double buffering untuk mencegah layar berkedip (flickering)
+        setFocusable(true);      // Wajib true agar panel ini dapat menerima fokus input keyboard
     }
 
+    /** Dipanggil oleh GameLoop pada akhir setiap tick untuk memicu penggambaran ulang layar. */
     @Override
     public void render(GameWorld world) {
         this.currentWorld = world;
-        repaint();
+        repaint(); // Menjadwalkan pemanggilan paintComponent() secara asinkron di Swing EDT
     }
 
+    /**
+     * Metode utama rendering Swing: menggambar seluruh lapisan (layer) permainan secara berurutan
+     * dari lapisan paling belakang (lantai map) hingga lapisan paling depan (overlay status).
+     */
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
@@ -89,9 +111,12 @@ public class GamePanel extends JPanel implements Renderer {
 
         long now = System.currentTimeMillis();
         Graphics2D g2 = (Graphics2D) g.create();
+
+        // Gunakan Nearest-Neighbor interpolation agar sprite pixel-art tetap tajam saat diperbesar ke 48x48
         g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
         g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_OFF);
 
+        // Kelompokkan entitas aktif berdasarkan tipenya agar mudah digambar sesuai urutan layer (Z-order)
         List<Bomb> bombs = new ArrayList<>();
         List<Explosion> explosions = new ArrayList<>();
         List<PowerUp> powerUps = new ArrayList<>();
@@ -108,12 +133,13 @@ public class GamePanel extends JPanel implements Renderer {
                 powerUps.add(pu);
             } else if (entity instanceof Boss boss) {
                 bosses.add(boss);
-                enemies.add(boss);
+                enemies.add(boss); // Boss juga masuk daftar enemies agar ikut dirender di layer musuh
             } else if (entity instanceof Enemy enemy) {
                 enemies.add(enemy);
             }
         }
 
+        // Catat tile yang sedang diserang Leviathan untuk efek jejak air memudar (water trail)
         if (bosses.isEmpty()) {
             waterTrailTimestamps.clear();
         } else {
@@ -126,31 +152,36 @@ public class GamePanel extends JPanel implements Renderer {
             }
         }
 
+        // 1. Gambar HUD bagian atas (y = 0..54)
         drawTopHud(g2, world);
 
+        // 2. Geser titik asal koordinat (0,0) ke bawah HUD agar koordinat grid map mulai dari y = 0
         g2.translate(0, HUD_HEIGHT);
-        drawMapBase(g2, world.getCurrentMap());
-        drawWaterTrails(g2, now);
-        drawBossWarnings(g2, bosses, now);
-        drawPowerUps(g2, powerUps, now);
-        drawBombs(g2, bombs, now);
-        drawEnemies(g2, enemies, now);
-        drawPlayer(g2, world.getPlayer(), now);
-        drawBossAttacks(g2, bosses);
-        drawExplosions(g2, world.getCurrentMap(), explosions);
-        g2.translate(0, -HUD_HEIGHT);
+        drawMapBase(g2, world.getCurrentMap());        // Layer 1: Lantai, air, tembok, gate, switch, exit
+        drawWaterTrails(g2, now);                      // Layer 2: Jejak air sisa serangan boss
+        drawBossWarnings(g2, bosses, now);             // Layer 3: Tanda peringatan '!' sebelum boss menyerang
+        drawPowerUps(g2, powerUps, now);               // Layer 4: Item Power-Up (animasi naik-turun)
+        drawBombs(g2, bombs, now);                     // Layer 5: Bom aktif (animasi berdenyut)
+        drawEnemies(g2, enemies, now);                 // Layer 6: Normal Enemy & Boss + HP bar
+        drawPlayer(g2, world.getPlayer(), now);        // Layer 7: Karakter Player
+        drawBossAttacks(g2, bosses);                   // Layer 8: Gelombang serangan aktif Boss
+        drawExplosions(g2, world.getCurrentMap(), explosions); // Layer 9: Efek api ledakan (paling atas di arena)
+        g2.translate(0, -HUD_HEIGHT);                  // Kembalikan titik asal koordinat ke (0,0) layar
 
+        // 3. Gambar bar kontrol di bagian bawah dan layar overlay jika PAUSED / WIN / LOSE
         drawBottomControls(g2);
         drawStateOverlay(g2, world);
-        g2.dispose();
+        g2.dispose(); // Bebaskan resource grafis sementara
     }
 
     // ------------------------------------------------------------ Top HUD (Skor, Ikon Hati, Waktu + Widget Bom)
 
+    /** Menggambar panel status di bagian atas layar: Skor, ikon nyawa, timer, dan kartu bom aktif. */
     private void drawTopHud(Graphics2D g2, GameWorld world) {
         g2.setColor(new Color(15, 23, 42));
         g2.fillRect(0, 0, getWidth(), HUD_HEIGHT);
 
+        // Garis pemisah tipis antara HUD atas dan area peta
         g2.setColor(new Color(30, 41, 59));
         g2.drawLine(0, HUD_HEIGHT - 1, getWidth(), HUD_HEIGHT - 1);
 
@@ -159,12 +190,12 @@ public class GamePanel extends JPanel implements Renderer {
         int textY = 32;
         int cursorX = 14;
 
-        // 1. Skor ringkas
+        // 1. Tampilkan skor 4 digit dengan leading zero (mis. "SKOR 0300")
         String scoreText = String.format("SKOR %04d", world.getScore().getValue());
         g2.drawString(scoreText, cursorX, textY);
         cursorX += g2.getFontMetrics().stringWidth(scoreText) + 14;
 
-        // 2. Deretan ikon hati untuk nyawa
+        // 2. Tampilkan deretan ikon hati sesuai jumlah nyawa pemain yang tersisa
         int lives = Math.max(0, world.getPlayer().getLives());
         BufferedImage heartImg = assets.get("powerUp_heart.png");
         int heartSize = 20;
@@ -177,16 +208,17 @@ public class GamePanel extends JPanel implements Renderer {
         }
         cursorX += 11;
 
-        // 3. Sisa waktu
+        // 3. Tampilkan sisa waktu format MM:SS; berubah merah jika sisa waktu <= 30 detik
         int sec = world.getRemainingSeconds();
         String timeText = String.format("%02d:%02d", sec / 60, sec % 60);
         g2.setColor(sec <= 30 ? new Color(248, 113, 113) : new Color(226, 232, 240));
         g2.drawString(timeText, cursorX, textY);
 
-        // 4. Kartu info bom aktif di pojok kanan atas
+        // 4. Gambar kartu indikator jenis bom aktif di pojok kanan atas
         drawActiveBombWidget(g2, world.getPlayer());
     }
 
+    /** Menggambar kartu informasi jenis bom yang sedang dipilih beserta sisa slot dan jangkauan ledakan. */
     private void drawActiveBombWidget(Graphics2D g2, Player player) {
         BombType selected = player.getSelectedBombType();
         boolean remoteUnlocked = player.isRemoteUnlocked();
@@ -196,6 +228,7 @@ public class GamePanel extends JPanel implements Renderer {
         String detail;
         Color accentColor;
 
+        // Sesuaikan ikon, teks informasi, dan warna aksen berdasarkan jenis bom yang dipilih pemain
         switch (selected) {
             case PUMPED -> {
                 iconKey = "bomb_pumped.png";
@@ -226,6 +259,7 @@ public class GamePanel extends JPanel implements Renderer {
             }
         }
 
+        // Hitung lebar kartu secara dinamis berdasarkan panjang teks terlebar
         int titleW = g2.getFontMetrics(widgetTitleFont).stringWidth(title);
         int detailW = g2.getFontMetrics(widgetDetailFont).stringWidth(detail);
         int textBlockW = Math.max(titleW, detailW);
@@ -238,16 +272,19 @@ public class GamePanel extends JPanel implements Renderer {
         int cardX = getWidth() - cardW - 12;
         int cardY = (HUD_HEIGHT - cardH) / 2;
 
+        // Gambar latar belakang & bingkai kartu membulat (rounded rectangle)
         g2.setColor(new Color(30, 41, 59));
         g2.fillRoundRect(cardX, cardY, cardW, cardH, 8, 8);
         g2.setColor(accentColor);
         g2.drawRoundRect(cardX, cardY, cardW, cardH, 8, 8);
 
+        // Kotak tempat ikon bom di sebelah kiri kartu
         int iconBoxX = cardX + padX;
         int iconBoxY = cardY + (cardH - iconBoxSize) / 2;
         g2.setColor(new Color(15, 23, 42));
         g2.fillRoundRect(iconBoxX, iconBoxY, iconBoxSize, iconBoxSize, 6, 6);
 
+        // Gambar ikon bom; jika Remote Bomb belum terbuka, tampilkan transparan (alpha 35%)
         BufferedImage icon = assets.get(iconKey);
         if (icon != null) {
             Composite prev = g2.getComposite();
@@ -258,6 +295,7 @@ public class GamePanel extends JPanel implements Renderer {
             g2.setComposite(prev);
         }
 
+        // Gambar teks judul dan detail bom di sebelah kanan ikon
         int textX = iconBoxX + iconBoxSize + gap;
         g2.setFont(widgetTitleFont);
         g2.setColor(accentColor);
@@ -270,6 +308,7 @@ public class GamePanel extends JPanel implements Renderer {
 
     // ------------------------------------------------------------ Bottom Bar (4 Aksi Utama)
 
+    /** Menggambar bar panduan tombol aksi utama di bagian paling bawah layar. */
     private void drawBottomControls(Graphics2D g2) {
         int mapBottom = getHeight() - FOOTER_HEIGHT;
 
@@ -287,6 +326,7 @@ public class GamePanel extends JPanel implements Renderer {
 
     // ------------------------------------------------------------ Layer Map & Serangan Air
 
+    /** Menggambar grid dasar peta (lantai atau air) beserta objek statis di atasnya (tembok/gate/switch/exit). */
     private void drawMapBase(Graphics2D g2, Map map) {
         for (int y = 0; y < map.getHeight(); y++) {
             for (int x = 0; x < map.getWidth(); x++) {
@@ -295,11 +335,13 @@ public class GamePanel extends JPanel implements Renderer {
                 int py = y * TILE_SIZE;
                 char sym = map.getSymbol(p);
 
+                // Gambar tile dasar terlebih dahulu: Water Tile ('W') atau lantai biasa ('floor.png')
                 BufferedImage base = (sym == 'W') ? assets.get("water_tile.png") : assets.get("floor.png");
                 if (base != null) {
                     g2.drawImage(base, px, py, TILE_SIZE, TILE_SIZE, null);
                 }
 
+                // Gambar objek lingkungan di atas lantai berdasarkan simbol peta
                 BufferedImage tileImg = switch (sym) {
                     case '#' -> assets.get("block_indestructible.png");
                     case 'D' -> assets.get("block_destructible.png");
@@ -316,6 +358,7 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Menggambar efek jejak air biru yang perlahan memudar (fade-out) setelah serangan Leviathan selesai. */
     private void drawWaterTrails(Graphics2D g2, long now) {
         if (waterTrailTimestamps.isEmpty()) return;
 
@@ -324,10 +367,11 @@ public class GamePanel extends JPanel implements Renderer {
             java.util.Map.Entry<Position, Long> entry = it.next();
             long age = now - entry.getValue();
             if (age >= WATER_TRAIL_DURATION_MS) {
-                it.remove();
+                it.remove(); // Hapus jejak yang sudah melewati durasi 450 ms
                 continue;
             }
 
+            // Hitung faktor transparansi (1.0 saat baru muncul -> 0.0 saat hampir hilang)
             double fade = 1.0 - ((double) age / WATER_TRAIL_DURATION_MS);
             Position p = entry.getKey();
             int px = p.x() * TILE_SIZE;
@@ -344,9 +388,11 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Menggambar ikon tanda seru '!' berkedip pada tile yang menjadi target serangan Boss (fase WARNING). */
     private void drawBossWarnings(Graphics2D g2, List<Boss> bosses, long now) {
         if (bosses.isEmpty()) return;
 
+        // Osilasi alpha sinusoidal untuk efek kedip peringatan bahaya
         float alpha = (float) (0.50 + 0.45 * Math.abs(Math.sin(now / 120.0)));
         Composite prev = g2.getComposite();
         g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
@@ -361,6 +407,7 @@ public class GamePanel extends JPanel implements Renderer {
         g2.setComposite(prev);
     }
 
+    /** Menggambar gelombang air aktif saat Boss berada pada state ATTACKING. */
     private void drawBossAttacks(Graphics2D g2, List<Boss> bosses) {
         if (bosses.isEmpty()) return;
 
@@ -383,6 +430,7 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Menggambar sprite ledakan pada setiap tile yang masuk dalam jangkauan Explosion aktif. */
     private void drawExplosions(Graphics2D g2, Map map, List<Explosion> explosions) {
         if (explosions.isEmpty()) return;
 
@@ -393,7 +441,7 @@ public class GamePanel extends JPanel implements Renderer {
                 for (Explosion ex : explosions) {
                     if (ex.hits(p)) {
                         drawAt(g2, explosionImg, p);
-                        break;
+                        break; // Cukup gambar satu sprite ledakan per tile walau dua ledakan bertumpuk
                     }
                 }
             }
@@ -402,6 +450,7 @@ public class GamePanel extends JPanel implements Renderer {
 
     // ------------------------------------------------------------ Layer PowerUp, Bom, Musuh, Player
 
+    /** Menggambar item Power-Up di arena dengan efek animasi melayang naik-turun (±2 px). */
     private void drawPowerUps(Graphics2D g2, List<PowerUp> powerUps, long now) {
         int bobOffset = (int) Math.round(Math.sin(now / 220.0) * 2.0);
         for (PowerUp pu : powerUps) {
@@ -413,6 +462,7 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Memetakan objek PowerUp ke file sprite ikon yang sesuai berdasarkan tipe/nama kelasnya. */
     private BufferedImage resolvePowerUpSprite(PowerUp pu) {
         String key = (pu.getType() + " " + pu.getClass().getSimpleName()).toUpperCase(Locale.ROOT);
         if (key.contains("FIRE") || key.contains("FLAME") || key.contains("RANGE")) {
@@ -430,6 +480,7 @@ public class GamePanel extends JPanel implements Renderer {
         return assets.get("powerUp_bomb.png");
     }
 
+    /** Menggambar semua bom aktif dengan animasi skala berdenyut (skala 92% - 100%). */
     private void drawBombs(Graphics2D g2, List<Bomb> bombs, long now) {
         double pulse = 0.92 + 0.08 * Math.sin(now / 110.0);
         for (Bomb b : bombs) {
@@ -440,12 +491,14 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Menggambar Normal Enemy (menghadap sesuai arah gerak) dan Boss Leviathan beserta aura rentan & HP bar. */
     private void drawEnemies(Graphics2D g2, List<Enemy> enemies, long now) {
-        boolean vulnPulse = (now / 140) % 2 == 0;
+        boolean vulnPulse = (now / 140) % 2 == 0; // Kedipan setiap 140 ms saat Boss rentan diserang
 
         for (Enemy enemy : enemies) {
             Position pos = enemy.getPosition();
             if (enemy instanceof Boss boss) {
+                // Jika Boss sedang vulnerable, gambar aura lingkaran kuning berkedip di belakangnya
                 if (boss.isVulnerable() && vulnPulse) {
                     g2.setColor(new Color(250, 204, 21, 105));
                     g2.fillOval(pos.x() * TILE_SIZE + 2, pos.y() * TILE_SIZE + 2, TILE_SIZE - 4, TILE_SIZE - 4);
@@ -459,6 +512,7 @@ public class GamePanel extends JPanel implements Renderer {
         }
     }
 
+    /** Menggambar bar darah (HP) melayang tepat di atas sprite Boss (kuning saat vulnerable, merah saat kebal). */
     private void drawFloatingBossHpBar(Graphics2D g2, Boss boss) {
         Position pos = boss.getPosition();
         int barW = TILE_SIZE - 4;
@@ -470,20 +524,25 @@ public class GamePanel extends JPanel implements Renderer {
         int hp = Math.max(0, boss.getHealth());
         double ratio = Math.min(1.0, (double) hp / maxHp);
 
+        // Latar belakang bar HP
         g2.setColor(new Color(15, 23, 42, 230));
         g2.fillRoundRect(bx - 1, by - 1, barW + 2, barH + 2, 4, 4);
 
+        // Isi bar HP sesuai persentase sisa darah Boss
         g2.setColor(boss.isVulnerable() ? new Color(250, 204, 21) : new Color(239, 68, 68));
         g2.fillRoundRect(bx, by, (int) Math.round(barW * ratio), barH, 3, 3);
 
+        // Garis tepi bar HP
         g2.setColor(new Color(226, 232, 240, 200));
         g2.drawRoundRect(bx - 1, by - 1, barW + 2, barH + 2, 4, 4);
     }
 
+    /** Menggambar karakter Player; menyembunyikan sprite saat respawn atau berkedip ketika invulnerable. */
     private void drawPlayer(Graphics2D g2, Player player, long now) {
         if (player.getLives() <= 0 || player.isRespawning()) {
             return;
         }
+        // Efek kedip tiap 100 ms sebagai indikator visual pemain sedang kebal sementara (1,5 detik)
         if (player.isInvulnerable() && (now / 100) % 2 == 0) {
             return;
         }
@@ -493,6 +552,7 @@ public class GamePanel extends JPanel implements Renderer {
 
     // ------------------------------------------------------------ Helpers & Overlay
 
+    /** Menyimpulkan arah hadap musuh berdasarkan selisih koordinat tile sebelum dan sesudah bergerak. */
     private Direction trackDirection(Object entity, Position current) {
         Position prev = enemyPrevPos.put(entity, current);
         Direction dir = enemyFacing.getOrDefault(entity, Direction.DOWN);
@@ -508,11 +568,13 @@ public class GamePanel extends JPanel implements Renderer {
         return dir;
     }
 
+    /** Helper menggambar sprite ukuran penuh 1 tile (48x48 px) pada koordinat grid `p`. */
     private void drawAt(Graphics2D g2, BufferedImage img, Position p) {
         if (img == null || p == null) return;
         g2.drawImage(img, p.x() * TILE_SIZE, p.y() * TILE_SIZE, TILE_SIZE, TILE_SIZE, null);
     }
 
+    /** Helper menggambar sprite dengan faktor skala `scale` tepat di titik tengah tile `p`. */
     private void drawScaledAt(Graphics2D g2, BufferedImage img, Position p, double scale) {
         if (img == null || p == null) return;
         int size = (int) (TILE_SIZE * scale);
@@ -520,9 +582,10 @@ public class GamePanel extends JPanel implements Renderer {
         g2.drawImage(img, p.x() * TILE_SIZE + offset, p.y() * TILE_SIZE + offset, size, size, null);
     }
 
+    /** Menggambar layar overlay gelap transparan beserta teks status & petunjuk saat PAUSED, WIN, atau LOSE. */
     private void drawStateOverlay(Graphics2D g2, GameWorld world) {
         GameState state = world.getGameState();
-        if (state == GameState.PLAYING) return;
+        if (state == GameState.PLAYING) return; // Tidak ada overlay saat permainan berlangsung
 
         g2.setColor(new Color(0, 0, 0, 180));
         g2.fillRect(0, 0, getWidth(), getHeight());
@@ -547,6 +610,7 @@ public class GamePanel extends JPanel implements Renderer {
         drawCentered(g2, hint, getHeight() / 2 + 24);
     }
 
+    /** Helper menggambar teks tepat di tengah sumbu horizontal layar pada posisi vertikal `y`. */
     private void drawCentered(Graphics2D g2, String text, int y) {
         int x = (getWidth() - g2.getFontMetrics().stringWidth(text)) / 2;
         g2.drawString(text, x, y);
